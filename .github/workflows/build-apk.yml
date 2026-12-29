@@ -14,7 +14,7 @@ jobs:
         with:
           path: work/debug.keystore
           key: debug-keystore
-      - name: Apply the skin patch        
+      - name: Apply the skin patch 
         run: git apply machlator-skins.patch nba-auto.patch
       - name: Build
         run: sh build.sh build --accept-licenses --ludashi
