@@ -1,0 +1,180 @@
+diff --git a/android-app/src/main/kotlin/com/K1rAQu/Machlator/GameActivity.kt b/android-app/src/main/kotlin/com/K1rAQu/Machlator/GameActivity.kt
+index 4796215..bc2579d 100644
+--- a/android-app/src/main/kotlin/com/K1rAQu/Machlator/GameActivity.kt
++++ b/android-app/src/main/kotlin/com/K1rAQu/Machlator/GameActivity.kt
+@@ -1353,6 +1353,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
+         for (v in controlsView.stickViews) {
+             root.addView(v, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.LEFT))
+         }
++        if (Skin.hasDefense) PossessionSwitch(this, root, surfaceView) { controlsView.invalidate() }
+         root.addView(hud.root)
+         root.addView(
+             controlsView.pointerView,
+diff --git a/android-app/src/main/kotlin/com/K1rAQu/Machlator/Possession.kt b/android-app/src/main/kotlin/com/K1rAQu/Machlator/Possession.kt
+new file mode 100644
+index 0000000..bcfe3c8
+--- /dev/null
++++ b/android-app/src/main/kotlin/com/K1rAQu/Machlator/Possession.kt
+@@ -0,0 +1,35 @@
++package com.K1rAQu.Machlator
++
++/**
++ * NBA 2K26 Arcade Edition: the scoreboard has a red triangle under the score of the team with the ball.
++ * No Android here, so a PC test can run it on screenshots.
++ */
++object Possession {
++    enum class Side { LEFT, RIGHT }
++
++    /** True while the player's team defends: the skin then shows its def_ pictures. */
++    @Volatile var defense = false
++
++    // Places in the 16:9 picture: from its middle and from its top, both in picture heights' or widths' fractions.
++    private const val FROM_MIDDLE = 0.0635f // of the width
++    private const val FROM_TOP = 0.0778f    // of the height
++
++    /** The side whose triangle shows in a frame of [width] x [height], or null (menus, replays). */
++    fun read(width: Int, height: Int, pixel: (Int, Int) -> Int): Side? {
++        val picW = minOf(width.toFloat(), height * 16f / 9f)
++        val picH = picW * 9f / 16f
++        val y = (height - picH) / 2f + picH * FROM_TOP
++        fun red(dx: Float): Boolean {
++            val x = width / 2f + picW * dx
++            var hits = 0
++            for ((ox, oy) in listOf(0 to 0, -1 to 0, 1 to 0, 0 to -1, 0 to 1)) {
++                val c = pixel((x.toInt() + ox).coerceIn(0, width - 1), (y.toInt() + oy).coerceIn(0, height - 1))
++                if ((c shr 16 and 255) > 170 && (c shr 8 and 255) < 100 && (c and 255) < 110) hits++
++            }
++            return hits >= 3
++        }
++        val left = red(-FROM_MIDDLE)
++        val right = red(FROM_MIDDLE)
++        return if (left == right) null else if (left) Side.LEFT else Side.RIGHT
++    }
++}
+diff --git a/android-app/src/main/kotlin/com/K1rAQu/Machlator/PossessionSwitch.kt b/android-app/src/main/kotlin/com/K1rAQu/Machlator/PossessionSwitch.kt
+new file mode 100644
+index 0000000..3d6f095
+--- /dev/null
++++ b/android-app/src/main/kotlin/com/K1rAQu/Machlator/PossessionSwitch.kt
+@@ -0,0 +1,85 @@
++package com.K1rAQu.Machlator
++
++import android.app.Activity
++import android.graphics.Bitmap
++import android.graphics.Color
++import android.os.Handler
++import android.os.Looper
++import android.view.Gravity
++import android.view.PixelCopy
++import android.view.SurfaceView
++import android.widget.FrameLayout
++import android.widget.TextView
++
++/**
++ * The button that picks how the skin changes between offense and defense, and the reader behind its AUTO modes.
++ * Only there when the skin has def_ pictures.
++ */
++class PossessionSwitch(
++    private val activity: Activity,
++    root: FrameLayout,
++    private val game: SurfaceView,
++    private val changed: () -> Unit,
++) {
++    private val labels = listOf("AUTO: my team right", "AUTO: my team left", "OFFENSE", "DEFENSE")
++    private val prefs = activity.getSharedPreferences("possession", Activity.MODE_PRIVATE)
++    private var mode = prefs.getInt("mode", 0).coerceIn(0, labels.lastIndex)
++    private val handler = Handler(Looper.getMainLooper())
++    private val chip = TextView(activity)
++    private var frame: Bitmap? = null
++
++    private val tick = object : Runnable {
++        override fun run() {
++            if (!chip.isAttachedToWindow) return
++            if (mode < 2 && game.holder.surface.isValid && chip.isShown) copy(this)
++            else handler.postDelayed(this, 400)
++        }
++    }
++
++    init {
++        Possession.defense = mode == 3
++        chip.text = labels[mode]
++        chip.textSize = 11f
++        chip.setTextColor(Color.WHITE)
++        chip.setBackgroundColor(0x88000000.toInt())
++        chip.setPadding(24, 14, 24, 14)
++        chip.setOnClickListener {
++            mode = (mode + 1) % labels.size
++            prefs.edit().putInt("mode", mode).apply()
++            chip.text = labels[mode]
++            if (mode >= 2) show(mode == 3)
++        }
++        val place = FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END)
++        place.setMargins(0, 24, 48, 0)
++        root.addView(chip, place)
++        handler.postDelayed(tick, 1000)
++    }
++
++    private fun show(defense: Boolean) {
++        if (Possession.defense == defense) return
++        Possession.defense = defense
++        changed()
++    }
++
++    private fun copy(again: Runnable) {
++        val surface = game.holder.surfaceFrame
++        if (surface.width() <= 0 || surface.height() <= 0) {
++            handler.postDelayed(again, 400)
++            return
++        }
++        // A smaller copy of the game's own surface: the buttons over it are not in it.
++        val w = 960
++        val h = (w * surface.height() / surface.width()).coerceAtLeast(1)
++        val bitmap = frame?.takeIf { it.height == h } ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { frame = it }
++        val asked = runCatching {
++            PixelCopy.request(game, bitmap, { result ->
++                if (result == PixelCopy.SUCCESS && mode < 2) {
++                    val side = Possession.read(w, h) { x, y -> bitmap.getPixel(x, y) }
++                    if (side != null) show(side != if (mode == 0) Possession.Side.RIGHT else Possession.Side.LEFT)
++                }
++                handler.postDelayed(again, 400)
++            }, handler)
++        }.isSuccess
++        if (!asked) handler.postDelayed(again, 400)
++    }
++}
+diff --git a/android-app/src/main/kotlin/com/K1rAQu/Machlator/Skin.kt b/android-app/src/main/kotlin/com/K1rAQu/Machlator/Skin.kt
+index 66514de..5316b18 100644
+--- a/android-app/src/main/kotlin/com/K1rAQu/Machlator/Skin.kt
++++ b/android-app/src/main/kotlin/com/K1rAQu/Machlator/Skin.kt
+@@ -16,7 +16,17 @@ object Skin {
+ 
+     private fun dir(ctx: Context) = File(ctx.filesDir, "skin")
+ 
+-    fun get(slot: String): Bitmap? = images[slot]
++    val hasDefense: Boolean get() = images.keys.any { it.startsWith("def_") }
++
++    /** The picture of [slot]; on defense its def_ picture, where the pack has one. */
++    fun get(slot: String): Bitmap? {
++        if (Possession.defense) {
++            images["def_" + slot]?.let { return it }
++            // A def_ button without a pressed picture keeps its own look, not the offense one.
++            if (slot.endsWith("_pressed") && "def_" + slot.removeSuffix("_pressed") in images) return null
++        }
++        return images[slot]
++    }
+ 
+     fun load(ctx: Context) {
+         images = dir(ctx).listFiles().orEmpty().mapNotNull { file ->
+diff --git a/android-app/src/main/kotlin/com/K1rAQu/Machlator/SkinPack.kt b/android-app/src/main/kotlin/com/K1rAQu/Machlator/SkinPack.kt
+index 7fbad11..6c8364e 100644
+--- a/android-app/src/main/kotlin/com/K1rAQu/Machlator/SkinPack.kt
++++ b/android-app/src/main/kotlin/com/K1rAQu/Machlator/SkinPack.kt
+@@ -17,6 +17,8 @@ object SkinPack {
+         for (button in listOf("a", "b", "x", "y", "l", "r", "zl", "zr", "l3", "r3", "plus", "minus")) {
+             add(button)
+             add(button + "_pressed")
++            add("def_" + button)
++            add("def_" + button + "_pressed")
+         }
+         add("dpad")
+         for (stick in listOf("stick_l", "stick_r")) {
