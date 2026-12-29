@@ -1,21 +1,21 @@
 diff --git a/android-app/src/main/kotlin/com/K1rAQu/Machlator/GameActivity.kt b/android-app/src/main/kotlin/com/K1rAQu/Machlator/GameActivity.kt
-index 4796215..bc2579d 100644
+index 4796215..22066c5 100644
 --- a/android-app/src/main/kotlin/com/K1rAQu/Machlator/GameActivity.kt
 +++ b/android-app/src/main/kotlin/com/K1rAQu/Machlator/GameActivity.kt
 @@ -1353,6 +1353,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
          for (v in controlsView.stickViews) {
              root.addView(v, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.LEFT))
          }
-+        if (Skin.hasDefense) PossessionSwitch(this, root, surfaceView) { controlsView.invalidate() }
++        if (Skin.hasDefense) PossessionSwitch(surfaceView) { controlsView.invalidate() }
          root.addView(hud.root)
          root.addView(
              controlsView.pointerView,
 diff --git a/android-app/src/main/kotlin/com/K1rAQu/Machlator/Possession.kt b/android-app/src/main/kotlin/com/K1rAQu/Machlator/Possession.kt
 new file mode 100644
-index 0000000..bcfe3c8
+index 0000000..02ad1cf
 --- /dev/null
 +++ b/android-app/src/main/kotlin/com/K1rAQu/Machlator/Possession.kt
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,69 @@
 +package com.K1rAQu.Machlator
 +
 +/**
@@ -31,6 +31,40 @@ index 0000000..bcfe3c8
 +    // Places in the 16:9 picture: from its middle and from its top, both in picture heights' or widths' fractions.
 +    private const val FROM_MIDDLE = 0.0635f // of the width
 +    private const val FROM_TOP = 0.0778f    // of the height
++
++    /**
++     * The side the player takes on the Quick Game team screen, or null on any other picture: the orange READY
++     * diamond in the middle, and "P1" with its pad icon (white) under AWAY or under HOME.
++     */
++    fun team(width: Int, height: Int, pixel: (Int, Int) -> Int): Side? {
++        val picW = minOf(width.toFloat(), height * 16f / 9f)
++        val picH = picW * 9f / 16f
++        val left = (width - picW) / 2f
++        val top = (height - picH) / 2f
++        // The share of a box's pixels that match; the box is in pixels of a 1920 x 1080 picture.
++        fun share(x0: Int, y0: Int, x1: Int, y1: Int, match: (Int, Int, Int) -> Boolean): Float {
++            var hits = 0
++            var all = 0
++            for (y in (top + picH * y0 / 1080f).toInt() until (top + picH * y1 / 1080f).toInt()) {
++                for (x in (left + picW * x0 / 1920f).toInt() until (left + picW * x1 / 1920f).toInt()) {
++                    val c = pixel(x.coerceIn(0, width - 1), y.coerceIn(0, height - 1))
++                    all++
++                    if (match(c shr 16 and 255, c shr 8 and 255, c and 255)) hits++
++                }
++            }
++            return if (all == 0) 0f else hits.toFloat() / all
++        }
++        val orange = { r: Int, g: Int, b: Int -> r > 200 && g in 111..214 && b < 110 }
++        if (share(910, 850, 1010, 885, orange) < 0.8f || share(910, 950, 935, 975, orange) < 0.6f) return null
++        val white = { r: Int, g: Int, b: Int -> r > 190 && g > 190 && b > 190 }
++        val away = share(515, 976, 607, 1004, white)
++        val home = share(1315, 976, 1407, 1004, white)
++        return when {
++            away in 0.15f..0.5f && home < 0.05f -> Side.LEFT
++            home in 0.15f..0.5f && away < 0.05f -> Side.RIGHT
++            else -> null
++        }
++    }
 +
 +    /** The side whose triangle shows in a frame of [width] x [height], or null (menus, replays). */
 +    fun read(width: Int, height: Int, pixel: (Int, Int) -> Int): Side? {
@@ -53,77 +87,49 @@ index 0000000..bcfe3c8
 +}
 diff --git a/android-app/src/main/kotlin/com/K1rAQu/Machlator/PossessionSwitch.kt b/android-app/src/main/kotlin/com/K1rAQu/Machlator/PossessionSwitch.kt
 new file mode 100644
-index 0000000..3d6f095
+index 0000000..f4ec593
 --- /dev/null
 +++ b/android-app/src/main/kotlin/com/K1rAQu/Machlator/PossessionSwitch.kt
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,68 @@
 +package com.K1rAQu.Machlator
 +
-+import android.app.Activity
++import android.content.Context
 +import android.graphics.Bitmap
-+import android.graphics.Color
 +import android.os.Handler
 +import android.os.Looper
-+import android.view.Gravity
 +import android.view.PixelCopy
 +import android.view.SurfaceView
-+import android.widget.FrameLayout
-+import android.widget.TextView
 +
 +/**
-+ * The button that picks how the skin changes between offense and defense, and the reader behind its AUTO modes.
-+ * Only there when the skin has def_ pictures.
++ * Switches the skin between offense and defense by reading the game's picture. The player's side is read from the
++ * team screen and kept; until then it is home (the scoreboard's right). Only started when the skin has def_ pictures.
 + */
-+class PossessionSwitch(
-+    private val activity: Activity,
-+    root: FrameLayout,
-+    private val game: SurfaceView,
-+    private val changed: () -> Unit,
-+) {
-+    private val labels = listOf("AUTO: my team right", "AUTO: my team left", "OFFENSE", "DEFENSE")
-+    private val prefs = activity.getSharedPreferences("possession", Activity.MODE_PRIVATE)
-+    private var mode = prefs.getInt("mode", 0).coerceIn(0, labels.lastIndex)
++class PossessionSwitch(private val game: SurfaceView, private val changed: () -> Unit) {
 +    private val handler = Handler(Looper.getMainLooper())
-+    private val chip = TextView(activity)
 +    private var frame: Bitmap? = null
++    private val prefs = game.context.getSharedPreferences("possession", Context.MODE_PRIVATE)
++    private var mine = if (prefs.getBoolean("away", false)) Possession.Side.LEFT else Possession.Side.RIGHT
 +
 +    private val tick = object : Runnable {
 +        override fun run() {
-+            if (!chip.isAttachedToWindow) return
-+            if (mode < 2 && game.holder.surface.isValid && chip.isShown) copy(this)
-+            else handler.postDelayed(this, 400)
++            if (!game.isAttachedToWindow) return
++            if (game.holder.surface.isValid && game.isShown) copy() else again()
 +        }
 +    }
 +
 +    init {
-+        Possession.defense = mode == 3
-+        chip.text = labels[mode]
-+        chip.textSize = 11f
-+        chip.setTextColor(Color.WHITE)
-+        chip.setBackgroundColor(0x88000000.toInt())
-+        chip.setPadding(24, 14, 24, 14)
-+        chip.setOnClickListener {
-+            mode = (mode + 1) % labels.size
-+            prefs.edit().putInt("mode", mode).apply()
-+            chip.text = labels[mode]
-+            if (mode >= 2) show(mode == 3)
-+        }
-+        val place = FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END)
-+        place.setMargins(0, 24, 48, 0)
-+        root.addView(chip, place)
++        Possession.defense = false
 +        handler.postDelayed(tick, 1000)
 +    }
 +
-+    private fun show(defense: Boolean) {
-+        if (Possession.defense == defense) return
-+        Possession.defense = defense
-+        changed()
++    private fun again() {
++        handler.postDelayed(tick, 400)
 +    }
 +
-+    private fun copy(again: Runnable) {
++    private fun copy() {
 +        val surface = game.holder.surfaceFrame
 +        if (surface.width() <= 0 || surface.height() <= 0) {
-+            handler.postDelayed(again, 400)
++            again()
 +            return
 +        }
 +        // A smaller copy of the game's own surface: the buttons over it are not in it.
@@ -132,14 +138,25 @@ index 0000000..3d6f095
 +        val bitmap = frame?.takeIf { it.height == h } ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { frame = it }
 +        val asked = runCatching {
 +            PixelCopy.request(game, bitmap, { result ->
-+                if (result == PixelCopy.SUCCESS && mode < 2) {
-+                    val side = Possession.read(w, h) { x, y -> bitmap.getPixel(x, y) }
-+                    if (side != null) show(side != if (mode == 0) Possession.Side.RIGHT else Possession.Side.LEFT)
++                if (result == PixelCopy.SUCCESS) {
++                    val pixel = { x: Int, y: Int -> bitmap.getPixel(x, y) }
++                    val team = Possession.team(w, h, pixel)
++                    if (team != null && team != mine) {
++                        mine = team
++                        prefs.edit().putBoolean("away", team == Possession.Side.LEFT).apply()
++                    }
++                    // On the team screen no game runs: show the offense set.
++                    val side = if (team != null) mine else Possession.read(w, h, pixel)
++                    val defense = side != mine
++                    if (side != null && defense != Possession.defense) {
++                        Possession.defense = defense
++                        changed()
++                    }
 +                }
-+                handler.postDelayed(again, 400)
++                again()
 +            }, handler)
 +        }.isSuccess
-+        if (!asked) handler.postDelayed(again, 400)
++        if (!asked) again()
 +    }
 +}
 diff --git a/android-app/src/main/kotlin/com/K1rAQu/Machlator/Skin.kt b/android-app/src/main/kotlin/com/K1rAQu/Machlator/Skin.kt
