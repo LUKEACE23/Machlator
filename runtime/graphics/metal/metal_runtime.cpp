@@ -23,6 +23,7 @@
 #include "metal_runtime_cpu_copy.hpp"
 #include "metal_runtime_empty_fragment.hpp"
 #include "metal_runtime_fault_point.hpp"
+#include "metal_runtime_fetch_order.hpp"
 #include "metal_runtime_gpu_pauses.hpp"
 #include "metal_runtime_event_order.hpp"
 #include "metal_runtime_queue_ahead.hpp"
@@ -60,6 +61,8 @@
 #include "metal_runtime_span_index.hpp"
 #include "metal_runtime_staging_pool.hpp"
 #include "metal_runtime_submit_note.hpp"
+#include "metal_runtime_surface_picture.hpp"
+#include "metal_runtime_compiler_crash.hpp"
 #include "metal_runtime_args_refs.hpp"
 #include "metal_runtime_args_spare.hpp"
 #include "metal_runtime_cmd_parts.hpp"
@@ -81,6 +84,7 @@
 #include "heat_hold.hpp"
 #include "spirv_draw_merge.hpp"
 #include "split_pass.hpp"
+#include "metal_runtime_vis_join.hpp"
 #include "vis_slots.hpp"
 #include "lost_pipelines.hpp"
 #include "open_cmdbufs.hpp"
@@ -133,6 +137,7 @@
 #include "../../game/memory_holders.hpp"
 #include "../../darwin/cold_memory.hpp"
 #include "../../darwin/darwin_abi.hpp"
+#include "../../darwin/darwin_sync.hpp"
 #include "../../darwin/freed_memory.hpp"
 #include "../../darwin/thread_placement.hpp"
 #include "../../darwin/thread_policy.hpp"
@@ -277,6 +282,9 @@ vk::VkContext* g_vk = nullptr;
 
 // GPU completion tracking: metal_runtime_submit_completion.inl
 #include "metal_runtime_submit_completion.inl"
+
+// What Metal draws into an IOSurface, for OpenGL: metal_runtime_surface_picture.inl
+#include "metal_runtime_surface_picture.inl"
 
 // Vulkan call accounting and the frame pacing log: metal_runtime_diag_perf_log.inl
 #include "metal_runtime_diag_perf_log.inl"
@@ -514,9 +522,34 @@ void surface_available(ANativeWindow* window) {
     MLR_LOGI(kTag, "Android surface recreated: swapchain will be rebuilt at the next drawable");
 }
 
+SurfacePicture::~SurfacePicture() {
+    if (image.image == VK_NULL_HANDLE) return;
+    wait_for_submission(newest.load(std::memory_order_acquire), 2'000'000'000);
+    g_vk->destroy_image(image);
+    if (memory.fd >= 0) ::close(memory.fd);
+}
+
+std::shared_ptr<SurfacePicture> surface_picture(void* surface, uint64_t plane, bool dma_buf) {
+    if (!g_vk) return nullptr;
+    std::lock_guard lock(surface_pictures::g_mtx);
+    std::shared_ptr<void>* const place = frameworks::io_surface_picture(surface, plane);
+    if (!place) return nullptr;
+    if (!*place) {
+        *place = std::make_shared<SurfacePicture>(dma_buf);
+        surface_pictures::g_asked.fetch_add(1, std::memory_order_relaxed);
+    }
+    return std::static_pointer_cast<SurfacePicture>(*place);
+}
+
+bool wait_for_submission(uint64_t seq, int64_t max_ns) {
+    if (g_completed_seq.load(std::memory_order_acquire) >= seq) return true;
+    return max_ns > 0 && host_read_wait_gpu(seq, max_ns);
+}
+
 void report_pipelines_in_flight(int crash_tid, const char* dump_dir, void (*emit)(const char*)) {
     char line[640];
     note_link_crashed(crash_tid, emit);
+    note_shader_crashed(crash_tid, emit);
     for (auto& s : g_inflight) {
         const int32_t tid = s.tid.load(std::memory_order_acquire);
         if (tid == 0) continue;
@@ -666,6 +699,11 @@ void get_perf_stats(MetalPerfStats& out) {
     out.gpu_queue_busy_ns = g_stat_gpu_busy_ns.load(std::memory_order_relaxed);
     out.generated_frames = framegen::stats().generated;
     out.gpu_fault_stubs = gpu_fault_stub_count();
+}
+
+void note_opengl_gpu_time(uint64_t ns, bool waited_for) {
+    g_gpu_busy_ns_total.fetch_add(ns, std::memory_order_relaxed);
+    if (!waited_for) g_stat_gpu_busy_ns.fetch_add(ns, std::memory_order_relaxed);
 }
 
 uint32_t measured_gpu_clock_mhz() { return gpu_clock::for_hud(); }

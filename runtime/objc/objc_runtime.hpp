@@ -15,17 +15,23 @@
 
 #include "../loader/macho_mapper.hpp"
 #include "../loader/symbol_resolver.hpp"
+#include "../x86/guest.hpp"
 
 namespace machlator::objc {
 
 using SEL = const char*;
 using IMP = void*;
 struct ObjcClass;
+struct ObjcObject;
 
 struct ObjcObject {
     ObjcClass* isa = nullptr;
     // Host-managed objects carry refcount/magic; guest subclasses follow isa layout.
 };
+
+// Whether the method cache has the answer for this receiver's class: a method looked up while its class is still in
+// +initialize is not kept, and neither is one that follows from more than the isa.
+bool lookup_is_cached(const ObjcObject* self, SEL sel);
 
 // Selector-name hash for the method tables: heterogeneous lookup (find(const char*) / find(string_view)) without
 // building a std::string per lookup, which allocated for every selector longer than 22 characters.
@@ -143,6 +149,10 @@ ObjcClass* register_class(
     ObjcClass* superclass,
     size_t instance_size = sizeof(ObjcObject));
 
+// The class of a name nobody provides (AppKit's NSTouchBar ...), for a program that cannot start without one: below
+// NSObject, without methods. A program that asks whether there is such a class at all (a weak import) hears no.
+ObjcClass* register_placeholder_class(const char* name);
+
 // An instance of `cls`, and of the runtime's classes below it, has at least `instance_size` bytes.
 void widen_class(ObjcClass* cls, size_t instance_size);
 
@@ -202,6 +212,8 @@ ObjcClass* lookup_class(const char* name);
 // Classes of the game's images whose own instance methods include `sel` (not inherited), in name order.
 std::vector<ObjcClass*> game_classes_implementing(const char* sel);
 SEL register_selector(const char* name);
+// Whether anything loaded so far names this selector (a program's code that sends it has it in its list).
+bool selector_known(std::string_view name);
 
 // Protocols. One is told by its name: every image of a program has its own copy of @protocol(X). A class of the game
 // conforms to what its metadata lists; a class of the runtime to what add_protocols says, and one named Mlr<X>, the
@@ -260,9 +272,9 @@ template <typename T>
 void set_object_type(ObjcClass* cls) {
     if (!cls) return;
     widen_class(cls, sizeof(T));
-    register_class_method(cls, "alloc", reinterpret_cast<IMP>(+[](ObjcClass* c, SEL) -> void* { return make_object<T>(c); }));
+    register_class_method(cls, "alloc", ::machlator::x86::host_fn(+[](ObjcClass* c, SEL) -> void* { return make_object<T>(c); }));
     register_class_method(cls, "allocWithZone:",
-                          reinterpret_cast<IMP>(+[](ObjcClass* c, SEL, void*) -> void* { return make_object<T>(c); }));
+                          ::machlator::x86::host_fn(+[](ObjcClass* c, SEL, void*) -> void* { return make_object<T>(c); }));
 }
 
 // --- Autorelease pools --------------------------------------------------------------------------------------------

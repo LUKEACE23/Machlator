@@ -108,6 +108,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         const val EXTRA_STEAM_CLOUD_SAVES = "steam_cloud_saves"
         const val EXTRA_DISCORD_STUB = "discord_stub"         // a bundled Discord SDK replaced by the runtime's stub
         const val EXTRA_STEAM_DRM_FREE = "steam_drm_free"    // offline Steam API pretends init succeeded
+        const val EXTRA_STEAM_OFFLINE_ID = "steam_offline_id"              // what it says then (SteamOffline): the player's Steam ID
+        const val EXTRA_STEAM_OFFLINE_LANGUAGE = "steam_offline_language"  // and Steam's language
         const val EXTRA_MAC_ADDRESS = "mac_address"           // Mac App Store game: en0 address of the Mac it came from
         const val EXTRA_GAME_ARGS = "game_args"               // arguments another app of the game gave it ([Relaunch])
 
@@ -1259,7 +1261,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         L10n.load(this)  // the ":game" process: the language the launcher had when the game was started
         LauncherTheme.applyOverGame(this)
         // Which game: before any setting is read (live settings and the control layout are filed per game).
-        GameLibrary.select(this, intent.getStringExtra(EXTRA_GAME_ID))
+        GameLibrary.select(this, intent.getStringExtra(EXTRA_GAME_ID), intent.getStringExtra(EXTRA_APP_BUNDLE))
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         perfDiag = intent.getBooleanExtra(EXTRA_PERF_DIAG, false)
         abFlags = intent.getIntExtra(EXTRA_AB_FLAGS, 0)
@@ -1962,11 +1964,15 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         MachlatorJni.nativeSetNpuFiles(npu?.dir?.path ?: "", npu?.arch ?: "")
         MachlatorJni.nativeSetNfruFile(NfruFile.path(filesDir))
         MachlatorJni.nativeSetSwiftLibraries(File(filesDir, "swift/macosx").path)
+        if (MachO.intelRuns) MachlatorJni.nativeSetIntelLibraries(runCatching { IntelGames.libraries(this) }
+            .onFailure { android.util.Log.w("MLR_X86", "intel libraries: $it") }
+            .getOrDefault(""))
         MachlatorJni.nativeSetAdpf(if (psoWarmupOnly) LiveSettings.ADPF_OFF else live.adpf)
         // Before the game reads hw.memsize: how much memory it is told the machine has (its pools scale with it).
         MachlatorJni.nativeSetReportedMemoryMb(intent.getIntExtra(EXTRA_GAME_RAM_MB, 0))
         MachlatorJni.nativeSetDiscordStub(intent.getBooleanExtra(EXTRA_DISCORD_STUB, true))
-        MachlatorJni.nativeSetSteamDrmFree(intent.getBooleanExtra(EXTRA_STEAM_DRM_FREE, false))
+        MachlatorJni.nativeSetSteamDrmFree(intent.getBooleanExtra(EXTRA_STEAM_DRM_FREE, false), intent.getLongExtra(EXTRA_STEAM_OFFLINE_ID, 0L),
+            intent.getStringExtra(EXTRA_STEAM_OFFLINE_LANGUAGE) ?: "")
         MachlatorJni.nativeSetHdrOutput(!psoWarmupOnly && live.hdrOutput)
         MachlatorJni.nativeSetGameGamepad(!psoWarmupOnly && live.ownGamepad)
         MachlatorJni.nativeSetStartVars(GameGraphics.startVars(live, intent.getStringExtra(EXTRA_PROFILE_ID) ?: ""))
@@ -2417,20 +2423,19 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // the host at this point (this is the game's process, before the runtime starts): it is started anew at once.
         if (SteamHost.alive(this) && SteamHost.status(this)["state"] == "reconnecting") {
             startNote("Steam: the host runs but has lost its sign-in (state reconnecting): started anew")
-            SteamHost.stop(this)
-            val until = SystemClock.elapsedRealtime() + 5000
-            while (SteamHost.alive(this) && SystemClock.elapsedRealtime() < until) Thread.sleep(200)
+            stopSteamHostFully(5_000)
         }
+        var autoRetries = 0
         while (true) {
             steamSkipped = false
             val cannot = SteamHost.start(this, app, hostLog)
             val failed = cannot ?: run {
                 showSignIn(title, str(R.string.starting_the_steam_client), hint,
                     listOf(str(R.string.start_without_steam) to { steamSkipped = true }))
-                SteamHost.waitReady(applicationContext, 60_000, { steamSkipped }) { stage ->
+                SteamHost.waitReady(applicationContext, 60_000, { steamSkipped }, { stage ->
                     val s = (SystemClock.elapsedRealtime() - t0) / 1000
                     runOnUiThread { front?.takeIf { it.storeSigningIn && !it.isDestroyed }?.loadingView?.signInDetail(str(R.string.s_2, stage, s)) }
-                }
+                }, stallMs = 26_000)
             }
             if (steamSkipped) {
                 startNote("Steam: skipped on the start screen after ${(SystemClock.elapsedRealtime() - t0) / 1000} s " +
@@ -2455,6 +2460,12 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             }
             val why = failed ?: str(R.string.the_steam_client_is_not_downloaded)
             val st = SteamHost.status(this)
+            if (failed != null && autoRetries < 2 && SteamHost.unanswered(this)) {
+                autoRetries++
+                startNote("Steam: logon failed (${st["detail"]}); trying another server automatically ($autoRetries/2)")
+                stopSteamHostFully(5_000)
+                continue
+            }
             startNote("Steam: not signed in after ${(SystemClock.elapsedRealtime() - t0) / 1000} s: host " +
                 "${if (SteamHost.alive(this)) "running" else "not running"}, state ${st["state"] ?: "none"}" +
                 "${st["detail"]?.let { " ($it)" } ?: ""}; shown to the player: $why")
@@ -2466,10 +2477,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             }
             when (askOnStartScreen(str(R.string.could_not_sign_in_to_steam), why, offlineHint, choices)) {
                 StoreAnswer.RETRY -> {
+                    autoRetries = 0
                     // A host that failed may still be on its way out: it goes first, the next start is a fresh one.
-                    SteamHost.stop(this)
-                    val until = SystemClock.elapsedRealtime() + 5000
-                    while (SteamHost.alive(this) && SystemClock.elapsedRealtime() < until) Thread.sleep(200)
+                    stopSteamHostFully(5_000)
                 }
                 StoreAnswer.WITHOUT -> return true
                 else -> return false  // CLOSE (the cloud saves' answers are not offered here)
@@ -2493,13 +2503,14 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             }
         }
         SteamHost.letGo(this)
+        var autoRetries = 0
         while (true) {
             showSignIn(title, str(R.string.starting_the_steam_client), str(R.string.the_steam_account_of_the_stores))
             val t0 = SystemClock.elapsedRealtime()
-            SteamHost.stop(this)
-            while (SteamHost.alive(this) && SystemClock.elapsedRealtime() - t0 < 10_000) Thread.sleep(100)
-            val why = if (SteamHost.alive(this)) SteamHost.describe(this)
-                else runCatching { SteamHost.start(this, app, hostLog) ?: SteamHost.waitReady(applicationContext, 60_000) }
+            SteamHost.letGo(this)
+            stopSteamHostFully(5_000)
+            val why = if (SteamHost.steamPids(this).isNotEmpty()) SteamHost.describe(this)
+                else runCatching { SteamHost.start(this, app, hostLog) ?: SteamHost.waitReady(applicationContext, 60_000, stallMs = 26_000) }
                     .getOrElse { it.toString() }
             val s = (SystemClock.elapsedRealtime() - t0) / 1000
             if (why == null) {
@@ -2517,13 +2528,32 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 return true
             }
             startNote("Steam Cloud: the Steam client did not come back in $s s: $why")
+            if (autoRetries < 2 && SteamHost.unanswered(this)) {
+                // A CM that passed Valve's connection can still stall during logon; retry on another one before asking.
+                autoRetries++
+                startNote("Steam Cloud: retrying the Steam client automatically on another server ($autoRetries/2)")
+                continue
+            }
             if (askOnStartScreen(str(R.string.could_not_sign_in_to_steam), why, "",
-                    listOf(str(R.string.try_again) to StoreAnswer.RETRY, str(R.string.close) to StoreAnswer.CLOSE)) == StoreAnswer.RETRY) continue
+                    listOf(str(R.string.try_again) to StoreAnswer.RETRY, str(R.string.close) to StoreAnswer.CLOSE)) == StoreAnswer.RETRY) {
+                autoRetries = 0
+                continue
+            }
             GameKeepAliveService.stop(this)
             runOnUiThread { finish(); Process.killProcess(Process.myPid()) }
             Thread.sleep(10_000)  // the game must not begin in the moment that takes
             return false
         }
+    }
+
+    /** Stops the Steam host and makes sure no ":steam" process is left holding the loopback ports (a stuck log-off). */
+    private fun stopSteamHostFully(maxWaitMs: Long) {
+        SteamHost.stop(this)
+        val until = SystemClock.elapsedRealtime() + maxWaitMs
+        while (SteamHost.steamPids(this).isNotEmpty() && SystemClock.elapsedRealtime() < until) Thread.sleep(100)
+        for (pid in SteamHost.steamPids(this)) runCatching { Process.killProcess(pid) }
+        val deadUntil = SystemClock.elapsedRealtime() + 4_000
+        while (SteamHost.steamPids(this).isNotEmpty() && SystemClock.elapsedRealtime() < deadUntil) Thread.sleep(100)
     }
 
     /** What the runtime needs to give the game Valve's client; set before the runtime starts. */
@@ -2545,6 +2575,10 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             // says "not installed" for each (steam_bridge.cpp; The Long Dark offered to download WINTERMUTE).
             val addOns = SteamStore.installedAddOnIds(this, appId)
             android.system.Os.setenv("MACHLATOR_STEAM_DLC", addOns.joinToString(","), true)
+            // Where this game is, and the one it belongs to (tModLoader asks Steam for Terraria's folder).
+            val apps = listOfNotNull(appId, FolderGames.ofSteam(appId)?.baseSteamId)
+                .mapNotNull { id -> StoreJob.installedDir(this, "steam", id.toString())?.let { "$id=${it.path}" } }
+            android.system.Os.setenv("MACHLATOR_STEAM_APPS", apps.joinToString("\n"), true)
             startNote("Steam: add-ons of app $appId the launcher installed: ${addOns.joinToString().ifEmpty { "none" }}")
         }.onFailure { android.util.Log.w("MLR_STEAM", "steam env: $it") }
     }
